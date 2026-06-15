@@ -15,6 +15,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.image import MIMEImage
 from pathlib import Path
+from urllib.parse import urlparse
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -27,6 +28,13 @@ RECIPIENTS        = [r.strip() for r in os.environ.get("RECIPIENTS", GMAIL_USER)
 TODAY    = datetime.now().strftime("%B %d, %Y")
 WEEK_AGO = (datetime.now() - timedelta(days=7)).strftime("%B %d, %Y")
 SENT_URLS_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sent_urls.log")
+
+# Diversity + quality guards (added after the window-film digest incident)
+MAX_PER_DOMAIN = 2          # no single site may supply more than this many stories
+DENY_DOMAINS = (            # SEO / installer marketing blogs that mimic our keywords
+    "windowfilm", "window-film", "windowtint", "window-tint",
+    "tinting", "solarfilm", "solar-film",
+)
 
 INOVUES_CONTEXT = """
 INOVUES installs secondary window retrofit systems on commercial buildings in NYC and New England.
@@ -41,6 +49,11 @@ Key interests:
 - Office-to-residential/hotel conversions (major retrofit opportunity)
 - Any building upgrading facades, windows, or energy systems
 - New England building energy policy and programs
+
+IMPORTANT - what INOVUES is NOT: window film, window tint, and solar-control films are SUBSTITUTE
+products that COMPETE with INOVUES; they are not INOVUES technology. Treat single-vendor marketing
+or SEO pages (e.g. window-film installer blogs) as low value. Only surface film/tint items if they
+are genuine competitor moves or market-shift news, and score promotional/SEO pages 1-3.
 """
 
 SEARCH_QUERIES = [
@@ -161,7 +174,7 @@ def search_with_claude(query: str) -> list[dict]:
             "tools": [{"type": "web_search_20250305", "name": "web_search"}],
             "messages": [{
                 "role": "user",
-                "content": f"Search the web for: {query}\n\nIMPORTANT: Only include results published within the last 7 days (after {WEEK_AGO}). Skip anything older.\n\nList the top 3-4 recent results as a JSON array with fields: title, url, snippet. Return ONLY the JSON array, nothing else."
+                "content": f"Search the web for: {query}\n\nIMPORTANT: Only include results published within the last 7 days (after {WEEK_AGO}). Skip anything older. Skip vendor marketing, SEO, and promotional pages.\n\nList the top 4-5 recent results as a JSON array with fields: title, url, snippet. Return ONLY the JSON array, nothing else."
             }]
         }, timeout=45)
         blocks = r.json().get("content", [])
@@ -219,6 +232,7 @@ def search_with_claude(query: str) -> list[dict]:
 def fetch_all() -> list[dict]:
     all_articles = []
     seen_urls    = set()
+    domain_counts = {}   # how many stories we've taken from each domain this run
 
     # Load previously sent URLs to avoid duplicates across weeks
     if os.path.exists(SENT_URLS_LOG):
@@ -233,15 +247,26 @@ def fetch_all() -> list[dict]:
 
         for res in results:
             url = res.get("url", "")
-            if url and url not in seen_urls:
-                seen_urls.add(url)
-                all_articles.append({
-                    "category":    target["category"],
-                    "source_name": target["source"],
-                    "title":       res.get("title", ""),
-                    "url":         url,
-                    "snippet":     (res.get("snippet", "") or "")[:600],
-                })
+            if not url or url in seen_urls:
+                continue
+            domain = urlparse(url).netloc.lower()
+            if domain.startswith("www."):
+                domain = domain[4:]
+            # skip SEO / vendor-marketing blogs that mimic INOVUES keywords
+            if any(bad in domain for bad in DENY_DOMAINS):
+                continue
+            # diversity cap: don't let one site flood the digest
+            if domain_counts.get(domain, 0) >= MAX_PER_DOMAIN:
+                continue
+            seen_urls.add(url)
+            domain_counts[domain] = domain_counts.get(domain, 0) + 1
+            all_articles.append({
+                "category":    target["category"],
+                "source_name": target["source"],
+                "title":       res.get("title", ""),
+                "url":         url,
+                "snippet":     (res.get("snippet", "") or "")[:600],
+            })
 
         print(f"    -> {len(results)} results")
 
@@ -273,11 +298,11 @@ Instructions:
    - "Commercial Real Estate News" - CRE market trends, vacancy, landlord/owner news, building transactions context
    - "Deals Announced" - commercial building sales and acquisitions only
    - "Utility News" - utility rebate programs, incentives, energy rate changes, utility company news
-2. Be INCLUSIVE - if there is any angle for INOVUES, include it. Only skip articles 100% unrelated to buildings or energy.
+2. Prioritize QUALITY and relevance to INOVUES's actual product (secondary glazing / secondary window retrofits). Window film and tint are SUBSTITUTES, not INOVUES tech — include them only as genuine competitor or market-shift news, and score single-vendor marketing or SEO pages 1-3. Skip purely promotional pages.
 3. For each article write a sharp "INOVUES angle" - what is the business implication in 1-2 sentences.
 4. Score 1-10: 10=direct sales lead or urgent action, 7-9=strong opportunity, 4-6=useful intel, 1-3=background awareness.
 5. Write one punchy headline summary for the whole digest.
-6. You MUST include at least 5 stories total across all categories.
+6. Aim for up to 8 of the strongest stories total across all categories. Only include a story if it scores 4 or higher. If fewer than 8 qualify, include fewer and reflect the quiet week in the headline summary — NEVER pad with low-value, marketing, or SEO content just to reach a number.
 7. Only include categories that have at least 1 story. Omit empty categories entirely.
 8. Use these emojis: Competitor Intelligence=🔍, Market & Industry News=🏗️, Commercial Real Estate News=🏢, Deals Announced=🤝, Utility News=⚡
 
