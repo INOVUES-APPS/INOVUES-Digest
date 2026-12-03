@@ -1,6 +1,9 @@
 [build]
-builder = "nixpacks"
+builder = "RAILPACK"
 
 [deploy]
 startCommand = "python digest.py"
-cronSchedule = "0 12 * * 1"
+# Mondays 13:00 UTC = 8 AM Eastern in winter (UTC-5), 9 AM in summer (UTC-4)
+cronSchedule = "0 13 * * 1"
+# A cron run must never be retried: a retry after the send would email everyone twice
+restartPolicyType = "NEVER"
