@@ -1,63 +1,66 @@
-# INOVUES Daily News Digest
+# INOVUES Weekly Intelligence Digest
 
-Automated daily intelligence briefing for INOVUES, delivered every morning at 8 AM EST.
+Automated weekly briefing for INOVUES, emailed every Monday at 8 AM Eastern (13:00 UTC).
+Runs as a **Railway cron service** (it moved from the Hetzner server in Dec 2026).
 
-Covers: NYC Local Law 97, Commercial Real Estate NYC, Facade & Building Envelope, Energy Efficiency Incentives, NYC DOB Regulations.
+## What is in the email
 
-## Setup
+**1. General News**: about 60 targeted web searches (Claude + web search), curated by Claude into 5 categories:
+Industry & Adjacent Tech, Market & Industry News, Commercial Real Estate News, Deals Announced, Utility News.
+Each story gets an "INOVUES angle" and a 1 to 10 score. Up to 8 stories, score 4 or higher only.
 
-### 1. Clone and install dependencies
+**2. Competitor Watch**: for each competitor in `competitors.py`:
+
+| Check | How | Compared to |
+|---|---|---|
+| News | Claude web search, last 7 days | URLs already sent (never repeats) |
+| LinkedIn | Apollo company data (headcount, open jobs, funding, description) + web search for public LinkedIn posts | Last week's Apollo snapshot |
+| Website | Sitemap (all public pages) + text of key pages | Last week's snapshot |
+
+The first run only saves a baseline. Changes show from the second run on.
+
+Competitors: LuxWall, Alpen (WinSert), Indow (IndowPRO), State Energy Group (NovaVu, formerly Intelligent
+Energy Group), WexEnergy (WexWindows), Thermolite (RetroWAL), QUANTA Technologies, Larson (Commercial Insider).
+
+## Files
+
+| File | Job |
+|---|---|
+| `digest.py` | Main run: General News, email layout, send |
+| `competitors.py` | Competitor list + Competitor Watch checks |
+| `ai.py` | Claude API helpers (search, JSON answers, 429 backoff) |
+| `railway.toml` | Railway build, start command, cron schedule |
+
+## Add or remove a competitor
+
+Edit the `COMPETITORS` list in `competitors.py`. Copy one block. `pages` are the key pages to watch
+(the homepage is always watched). Leave `pages` out and the bot picks pages from the homepage menu.
+
+## Website rules (do not change)
+
+The bot names itself honestly (`INOVUES-Digest-Bot/1.0`) and obeys robots.txt. It never fakes a browser.
+If a site blocks bots (for example Larson), the bot uses web search for new pages on that site instead.
+
+## State (memory between runs)
+
+`STATE_DIR` (Railway volume at `/data`) holds:
+- `sent_urls.log`: every URL already emailed
+- `competitors/<name>.json`: last week's sitemap, key-page text, Apollo snapshot and job titles
+
+If the volume is lost, the next run is a new baseline. Nothing breaks.
+
+## Environment variables
+
+See `.env.example`. Secrets (Anthropic key, Gmail app password, Apollo key) go into Railway > Variables.
+
+## Test without sending
+
 ```bash
-git clone https://github.com/StephanBK/inovues-digest.git
-cd inovues-digest
-pip3 install -r requirements.txt --break-system-packages
+PREVIEW_ONLY=1 ONLY_COMPETITORS=1 python digest.py   # fast: competitors only, writes preview.html
+PREVIEW_ONLY=1 python digest.py                      # full run, writes preview.html
 ```
 
-### 2. Add the INOVUES logo
-Place `logo.jpg` in the project root (the INOVUES 500x500 logo).
+## Cost per weekly run (approx.)
 
-### 3. Configure environment
-```bash
-cp .env.example .env
-nano .env
-```
-
-Fill in:
-- `ANTHROPIC_API_KEY` — your Anthropic API key
-- `GMAIL_USER` — Gmail address to send from
-- `GMAIL_APP_PASS` — Google App Password (see below)
-- `RECIPIENTS` — comma-separated recipient emails
-- `GNEWS_API_KEY` — free key from https://gnews.io (optional but recommended)
-
-### 4. Get a Gmail App Password
-1. Go to https://myaccount.google.com/security
-2. Enable 2-Step Verification if not already on
-3. Search for "App passwords"
-4. Create one for "Mail" → copy the 16-character password
-5. Paste into `.env` as `GMAIL_APP_PASS`
-
-### 5. Test it
-```bash
-chmod +x run.sh
-./run.sh
-```
-
-### 6. Schedule daily at 8 AM EST (UTC-4 in summer, UTC-5 in winter)
-```bash
-crontab -e
-```
-Add:
-```
-0 12 * * * /root/inovues-digest/run.sh >> /root/inovues-digest/digest.log 2>&1
-```
-(12:00 UTC = 8:00 AM EST)
-
-## News Sources
-- Brave Search API (preferred) — sign up at https://api.search.brave.com
-- GNews API (fallback) — free tier at https://gnews.io
-
-## Relevance Scoring
-Each story is scored 1-10 by Claude based on relevance to INOVUES:
-- **8-10**: Critical — directly affects INOVUES business or customers
-- **5-7**: Relevant — useful market intelligence  
-- **1-4**: Low — general background noise (usually excluded)
+- Claude Haiku: about 60 general searches + about 3 searches and 1 summary per competitor
+- Apollo: 8 companies x (1 enrich + 1 job page) = 16 credits per week, about 70 per month

@@ -1,33 +1,44 @@
 #!/usr/bin/env python3
 """
 INOVUES Weekly Intelligence Digest
-Uses Claude with web search to find fresh content from targeted sources.
-Sends branded HTML email every Monday at 8 AM EST.
+
+Two sections, sent every Monday:
+  1. GENERAL NEWS     - Claude web search over ~60 targeted sources, curated into 5 categories.
+  2. COMPETITOR WATCH - for each competitor (see competitors.py): news, LinkedIn/company changes
+                        (Apollo + web search) and website changes (compared to last week).
+
+Env flags for testing:
+  PREVIEW_ONLY=1        write preview.html, do not send the email
+  ONLY_COMPETITORS=1    skip the General News section (fast test of Competitor Watch)
+  RECIPIENTS=a@b.com    override who gets the email
 """
 
-import os
 import json
+import os
 import smtplib
-import requests
 import time
 from datetime import datetime, timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from email.mime.image import MIMEImage
-from pathlib import Path
+from html import escape
 from urllib.parse import urlparse
+
 from dotenv import load_dotenv
 
 load_dotenv()
 
-ANTHROPIC_API_KEY = os.environ["ANTHROPIC_API_KEY"]
-GMAIL_USER        = os.environ["GMAIL_USER"]
-GMAIL_APP_PASS    = os.environ["GMAIL_APP_PASS"]
-RECIPIENTS        = [r.strip() for r in os.environ.get("RECIPIENTS", GMAIL_USER).split(",") if r.strip()]
+from ai import CALL_GAP_SECONDS, ask_claude_json, search_with_claude  # noqa: E402  (needs env loaded first)
+from competitors import STATE_DIR, run_competitor_watch                # noqa: E402
+
+GMAIL_USER     = os.environ.get("GMAIL_USER", "")
+GMAIL_APP_PASS = os.environ.get("GMAIL_APP_PASS", "")
+RECIPIENTS     = [r.strip() for r in os.environ.get("RECIPIENTS", GMAIL_USER).split(",") if r.strip()]
+PREVIEW_ONLY     = os.environ.get("PREVIEW_ONLY", "") == "1"
+ONLY_COMPETITORS = os.environ.get("ONLY_COMPETITORS", "") == "1"
 
 TODAY    = datetime.now().strftime("%B %d, %Y")
 WEEK_AGO = (datetime.now() - timedelta(days=7)).strftime("%B %d, %Y")
-SENT_URLS_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sent_urls.log")
+SENT_URLS_LOG = os.path.join(STATE_DIR, "sent_urls.log")
 
 # Diversity + quality guards (added after the window-film digest incident)
 MAX_PER_DOMAIN = 2          # no single site may supply more than this many stories
@@ -38,13 +49,13 @@ DENY_DOMAINS = (            # SEO / installer marketing blogs that mimic our key
 
 INOVUES_CONTEXT = """
 INOVUES installs secondary window retrofit systems on commercial buildings in NYC and New England.
-Their product overlays existing windows without full replacement, cutting energy loss and helping 
+Their product overlays existing windows without full replacement, cutting energy loss and helping
 buildings comply with NYC Local Law 97 carbon limits.
 Key interests:
 - LL97 fines, enforcement, compliance deadlines
-- Utility rebate/incentive programs for window or facade upgrades  
+- Utility rebate/incentive programs for window or facade upgrades
 - Large commercial building renovation, retrofit, or conversion projects (especially NYC)
-- Competitor moves (Indow Window, Alpen Windows)
+- Glazing industry and adjacent window tech (direct competitors are covered in a separate section)
 - New building energy regulations or mandates
 - Office-to-residential/hotel conversions (major retrofit opportunity)
 - Any building upgrading facades, windows, or energy systems
@@ -58,19 +69,17 @@ are genuine competitor moves or market-shift news, and score promotional/SEO pag
 
 SEARCH_QUERIES = [
 
-    # ── CATEGORY 1: Competitor Intelligence ──────────────────────────────────
-    {"category": "Competitor Intelligence", "source": "Indow Window",             "query": "Indow Window news updates 2026"},
-    {"category": "Competitor Intelligence", "source": "Alpen Windows",            "query": "Alpen High Performance Windows news 2026"},
-    {"category": "Competitor Intelligence", "source": "Ubiquitous Energy",        "query": "site:ubiquitousenergy.com news 2026"},
-    {"category": "Competitor Intelligence", "source": "Andluca Technologies",     "query": "site:andluca.com smart window news 2026"},
-    {"category": "Competitor Intelligence", "source": "Facade Tectonics",         "query": "site:facadetectonics.com facade building news 2026"},
-    {"category": "Competitor Intelligence", "source": "FGIA",                     "query": "site:fgiaonline.org window door skylight industry news 2026"},
-    {"category": "Competitor Intelligence", "source": "National Glass Association","query": "site:glass.org commercial glazing window news 2026"},
-    {"category": "Competitor Intelligence", "source": "glassonweb",               "query": "site:glassonweb.com commercial window glazing news 2026"},
-    {"category": "Competitor Intelligence", "source": "IGS Magazine",             "query": "site:igsmag.com window glazing industry news 2026"},
-    {"category": "Competitor Intelligence", "source": "Secondary Window Market",  "query": "commercial secondary window retrofit system competitor 2026"},
+    # -- CATEGORY 1: Industry & Adjacent Tech (direct competitors live in competitors.py) --
+    {"category": "Industry & Adjacent Tech", "source": "Ubiquitous Energy",        "query": "site:ubiquitousenergy.com news 2026"},
+    {"category": "Industry & Adjacent Tech", "source": "Andluca Technologies",     "query": "site:andluca.com smart window news 2026"},
+    {"category": "Industry & Adjacent Tech", "source": "Facade Tectonics",         "query": "site:facadetectonics.com facade building news 2026"},
+    {"category": "Industry & Adjacent Tech", "source": "FGIA",                     "query": "site:fgiaonline.org window door skylight industry news 2026"},
+    {"category": "Industry & Adjacent Tech", "source": "National Glass Association","query": "site:glass.org commercial glazing window news 2026"},
+    {"category": "Industry & Adjacent Tech", "source": "glassonweb",               "query": "site:glassonweb.com commercial window glazing news 2026"},
+    {"category": "Industry & Adjacent Tech", "source": "IGS Magazine",             "query": "site:igsmag.com window glazing industry news 2026"},
+    {"category": "Industry & Adjacent Tech", "source": "Secondary Window Market",  "query": "commercial secondary window retrofit system competitor 2026"},
 
-    # ── CATEGORY 2: Market & Industry News ───────────────────────────────────
+    # -- CATEGORY 2: Market & Industry News --
     {"category": "Market & Industry News",  "source": "GreenBiz",                 "query": "site:greenbiz.com commercial building energy efficiency retrofit 2026"},
     {"category": "Market & Industry News",  "source": "ENR",                      "query": "site:enr.com building retrofit renovation energy efficiency 2026"},
     {"category": "Market & Industry News",  "source": "Commercial Property Exec", "query": "site:cpexecutive.com building energy retrofit renovation 2026"},
@@ -98,7 +107,7 @@ SEARCH_QUERIES = [
     {"category": "Market & Industry News",  "source": "Facade Retrofits",         "query": "commercial building facade window energy retrofit NYC 2026"},
     {"category": "Market & Industry News",  "source": "Decarbonization",          "query": "commercial building decarbonization retrofit New York 2026"},
 
-    # ── CATEGORY 3: Commercial Real Estate News ───────────────────────────────
+    # -- CATEGORY 3: Commercial Real Estate News --
     {"category": "Commercial Real Estate News", "source": "Bisnow",              "query": "site:bisnow.com commercial real estate NYC building 2026"},
     {"category": "Commercial Real Estate News", "source": "CoStar",              "query": "site:costar.com commercial real estate market NYC 2026"},
     {"category": "Commercial Real Estate News", "source": "The Real Deal",       "query": "site:therealdeal.com commercial building NYC 2026"},
@@ -108,12 +117,12 @@ SEARCH_QUERIES = [
     {"category": "Commercial Real Estate News", "source": "CBRE",                "query": "site:cbre.com commercial real estate NYC market report 2026"},
     {"category": "Commercial Real Estate News", "source": "NYC Climate Office",  "query": "site:nyc.gov commercial building climate energy retrofit 2026"},
 
-    # ── CATEGORY 4: Deals Announced ──────────────────────────────────────────
+    # -- CATEGORY 4: Deals Announced --
     {"category": "Deals Announced", "source": "NYC Commercial Sales",            "query": "commercial building acquisition sale closed NYC 2026"},
     {"category": "Deals Announced", "source": "New England Commercial Sales",    "query": "commercial property sale deal closed New England 2026"},
     {"category": "Deals Announced", "source": "CRE Transactions",               "query": "commercial real estate transaction acquisition announced 2026"},
 
-    # ── CATEGORY 5: Utility News ─────────────────────────────────────────────
+    # -- CATEGORY 5: Utility News --
     {"category": "Utility News", "source": "Con Edison",                         "query": "Con Edison commercial building energy rebate incentive 2026"},
     {"category": "Utility News", "source": "NYSERDA",                            "query": "NYSERDA commercial building energy efficiency incentive 2026"},
     {"category": "Utility News", "source": "National Grid",                      "query": "National Grid commercial building rebate energy program 2026"},
@@ -129,121 +138,48 @@ SEARCH_QUERIES = [
 ]
 
 
-def anthropic_post(payload: dict, timeout: int = 60, max_retries: int = 4) -> requests.Response:
-    """POST to the Anthropic Messages API with 429 backoff and error-body logging.
-
-    On a 429 it waits (increasing) and retries. On any other 4xx/5xx it prints the
-    real error body (the API tells you exactly what's wrong, e.g. 'prompt is too long')
-    then raises, instead of swallowing it.
-    """
-    last = None
-    for attempt in range(max_retries):
-        r = requests.post(
-            "https://api.anthropic.com/v1/messages",
-            headers={
-                "x-api-key": ANTHROPIC_API_KEY,
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            },
-            json=payload,
-            timeout=timeout,
-        )
-        if r.status_code == 429:
-            wait = 20 * (attempt + 1)
-            print(f"    Rate limited (429) — waiting {wait}s (attempt {attempt + 1}/{max_retries})")
-            time.sleep(wait)
-            last = r
-            continue
-        if r.status_code >= 400:
-            print(f"    API error {r.status_code}: {r.text[:800]}")
-            r.raise_for_status()
-        return r
-    # Exhausted retries while still being rate limited
-    print(f"    Still rate limited after {max_retries} attempts.")
-    if last is not None:
-        last.raise_for_status()
-    raise RuntimeError("anthropic_post: no successful response")
+CATEGORY_EMOJI = {
+    "Industry & Adjacent Tech": "\U0001F50D",
+    "Market & Industry News": "\U0001F3D7️",
+    "Commercial Real Estate News": "\U0001F3E2",
+    "Deals Announced": "\U0001F91D",
+    "Utility News": "⚡",
+}
+FALLBACK_EMOJI = "\U0001F4F0"
+TEAL, TEAL_DARK, INK = "#1B9FAF", "#158c99", "#1a1a1a"
 
 
-def search_with_claude(query: str) -> list[dict]:
-    """Use Claude with web_search tool. Robustly parse whatever comes back."""
-    try:
-        r = anthropic_post({
-            "model": "claude-haiku-4-5",
-            "max_tokens": 1500,
-            "tools": [{"type": "web_search_20250305", "name": "web_search"}],
-            "messages": [{
-                "role": "user",
-                "content": f"Search the web for: {query}\n\nIMPORTANT: Only include results published within the last 7 days (after {WEEK_AGO}). Skip anything older. Skip vendor marketing, SEO, and promotional pages.\n\nList the top 4-5 recent results as a JSON array with fields: title, url, snippet. Return ONLY the JSON array, nothing else."
-            }]
-        }, timeout=45)
-        blocks = r.json().get("content", [])
+# ---------------------------------------------------------------------------
+# SENT-URL LOG (no repeats across weeks)
+# ---------------------------------------------------------------------------
 
-        # Try to find a text block with JSON
-        for block in blocks:
-            if block.get("type") == "text":
-                text = block["text"].strip()
-                # Strip markdown fences
-                if "```" in text:
-                    parts = text.split("```")
-                    for part in parts:
-                        part = part.strip()
-                        if part.startswith("json"):
-                            part = part[4:].strip()
-                        if part.startswith("["):
-                            try:
-                                return json.loads(part)
-                            except:
-                                pass
-                # Try direct parse
-                if "[" in text:
-                    start = text.index("[")
-                    end   = text.rindex("]") + 1
-                    try:
-                        return json.loads(text[start:end])
-                    except:
-                        pass
-
-        # If no JSON found, extract from tool_result blocks
-        for block in blocks:
-            if block.get("type") == "tool_result":
-                for sub in block.get("content", []):
-                    if sub.get("type") == "text":
-                        try:
-                            data = json.loads(sub["text"])
-                            results = []
-                            for item in data.get("results", data if isinstance(data, list) else []):
-                                results.append({
-                                    "title":   item.get("title", ""),
-                                    "url":     item.get("url", ""),
-                                    "snippet": item.get("description", item.get("snippet", ""))
-                                })
-                            if results:
-                                return results
-                        except:
-                            pass
-
-    except Exception as e:
-        print(f"    ⚠ Error: {e}")
-    return []
-
-
-
-def fetch_all() -> list[dict]:
-    all_articles = []
-    seen_urls    = set()
-    domain_counts = {}   # how many stories we've taken from each domain this run
-
-    # Load previously sent URLs to avoid duplicates across weeks
+def load_sent_urls() -> set:
     if os.path.exists(SENT_URLS_LOG):
-        with open(SENT_URLS_LOG, "r") as f:
-            seen_urls = set(line.strip() for line in f if line.strip())
-    prev_count = len(seen_urls)
+        with open(SENT_URLS_LOG) as f:
+            return {line.strip() for line in f if line.strip()}
+    return set()
+
+
+def log_sent_urls(urls: set) -> None:
+    os.makedirs(os.path.dirname(SENT_URLS_LOG), exist_ok=True)
+    with open(SENT_URLS_LOG, "a") as f:
+        for url in sorted(urls):
+            f.write(url + "\n")
+
+
+# ---------------------------------------------------------------------------
+# SECTION 1: GENERAL NEWS
+# ---------------------------------------------------------------------------
+
+def fetch_all(sent_urls: set) -> list[dict]:
+    all_articles = []
+    seen_urls = set(sent_urls)
+    domain_counts = {}   # how many stories we've taken from each domain this run
 
     for target in SEARCH_QUERIES:
         print(f"  [{target['category']}] {target['source']}")
-        results = search_with_claude(target["query"])
-        time.sleep(15)  # 15s gap — avoids all 429s even back to back
+        results = search_with_claude(target["query"], WEEK_AGO)
+        time.sleep(CALL_GAP_SECONDS)
 
         for res in results:
             url = res.get("url", "")
@@ -252,11 +188,9 @@ def fetch_all() -> list[dict]:
             domain = urlparse(url).netloc.lower()
             if domain.startswith("www."):
                 domain = domain[4:]
-            # skip SEO / vendor-marketing blogs that mimic INOVUES keywords
-            if any(bad in domain for bad in DENY_DOMAINS):
+            if any(bad in domain for bad in DENY_DOMAINS):   # SEO / vendor-marketing blogs
                 continue
-            # diversity cap: don't let one site flood the digest
-            if domain_counts.get(domain, 0) >= MAX_PER_DOMAIN:
+            if domain_counts.get(domain, 0) >= MAX_PER_DOMAIN:  # one site may not flood the digest
                 continue
             seen_urls.add(url)
             domain_counts[domain] = domain_counts.get(domain, 0) + 1
@@ -267,175 +201,177 @@ def fetch_all() -> list[dict]:
                 "url":         url,
                 "snippet":     (res.get("snippet", "") or "")[:600],
             })
-
         print(f"    -> {len(results)} results")
 
     print(f"  TOTAL: {len(all_articles)} unique articles")
     return all_articles
 
+
 def curate_with_claude(articles: list[dict]) -> dict:
-    # Cap inputs so an oversized snippet can't push the prompt past the model
-    # context limit — that over-length request was the silent 400 that crashed the bot.
+    # Cap inputs so an oversized prompt can't hit the model context limit (that was the silent 400 crash).
     capped = []
     for a in articles[:60]:
         a = dict(a)
         a["snippet"] = (a.get("snippet", "") or "")[:600]
         capped.append(a)
-    articles = capped
-    articles_text = json.dumps(articles, indent=2)
+    names = list(CATEGORY_EMOJI)
 
     prompt = f"""You are the intelligence analyst for INOVUES.
 
 {INOVUES_CONTEXT}
 
 Here are articles found this week ({WEEK_AGO} to {TODAY}):
-{articles_text}
+{json.dumps(capped, indent=2)}
 
 Instructions:
 1. Sort every article into EXACTLY one of these 5 categories (use these exact names):
-   - "Competitor Intelligence" - window/glazing/facade competitors, adjacent window tech, industry product news
-   - "Market & Industry News" - building energy, decarbonization, retrofits, green building standards, policy, office conversions
-   - "Commercial Real Estate News" - CRE market trends, vacancy, landlord/owner news, building transactions context
-   - "Deals Announced" - commercial building sales and acquisitions only
-   - "Utility News" - utility rebate programs, incentives, energy rate changes, utility company news
-2. Prioritize QUALITY and relevance to INOVUES's actual product (secondary glazing / secondary window retrofits). Window film and tint are SUBSTITUTES, not INOVUES tech — include them only as genuine competitor or market-shift news, and score single-vendor marketing or SEO pages 1-3. Skip purely promotional pages.
-3. For each article write a sharp "INOVUES angle" - what is the business implication in 1-2 sentences.
+   - "{names[0]}" - glazing/window/facade industry news, trade associations, adjacent window tech (smart/solar glass)
+   - "{names[1]}" - building energy, decarbonization, retrofits, green building standards, policy, office conversions
+   - "{names[2]}" - CRE market trends, vacancy, landlord/owner news, building transactions context
+   - "{names[3]}" - commercial building sales and acquisitions only
+   - "{names[4]}" - utility rebate programs, incentives, energy rate changes, utility company news
+2. Prioritize QUALITY and relevance to INOVUES's actual product (secondary glazing / secondary window retrofits).
+   Window film and tint are SUBSTITUTES, not INOVUES tech; include them only as genuine market-shift news, and score
+   single-vendor marketing or SEO pages 1-3. Skip purely promotional pages.
+3. For each article write a sharp "INOVUES angle": the business implication in 1-2 sentences.
 4. Score 1-10: 10=direct sales lead or urgent action, 7-9=strong opportunity, 4-6=useful intel, 1-3=background awareness.
 5. Write one punchy headline summary for the whole digest.
-6. Aim for up to 8 of the strongest stories total across all categories. Only include a story if it scores 4 or higher. If fewer than 8 qualify, include fewer and reflect the quiet week in the headline summary — NEVER pad with low-value, marketing, or SEO content just to reach a number.
-7. Only include categories that have at least 1 story. Omit empty categories entirely.
-8. Use these emojis: Competitor Intelligence=🔍, Market & Industry News=🏗️, Commercial Real Estate News=🏢, Deals Announced=🤝, Utility News=⚡
+6. Aim for up to 8 of the strongest stories total. Only include a story if it scores 4 or higher. If fewer than 8
+   qualify, include fewer and reflect the quiet week in the headline. NEVER pad with low-value or SEO content.
+7. Only include categories that have at least 1 story.
+8. Do not use em dashes.
 
 Return ONLY valid JSON (no markdown fences):
 {{
-  "date": "Week of {WEEK_AGO} - {TODAY}",
   "headline_summary": "one punchy sentence summarizing the week for INOVUES",
   "categories": [
-    {{
-      "name": "exact category name from the list above",
-      "emoji": "emoji",
-      "stories": [
-        {{
-          "source_name": "source",
-          "title": "title",
-          "url": "url",
-          "insight": "INOVUES angle in 1-2 sentences",
-          "score": 7
-        }}
-      ]
-    }}
+    {{"name": "exact category name", "stories": [
+      {{"source_name": "source", "title": "title", "url": "url", "insight": "INOVUES angle", "score": 7}}
+    ]}}
   ]
 }}"""
+    result = ask_claude_json(prompt, max_tokens=4000)
+    if not isinstance(result, dict):
+        raise ValueError("could not parse curation JSON")
+    return result
 
-    r = anthropic_post(
-        {"model": "claude-haiku-4-5", "max_tokens": 4000, "messages": [{"role": "user", "content": prompt}]},
-        timeout=90,
-    )
-    content = r.json()["content"][0]["text"].strip()
-    
-    def try_parse(s):
-        try:
-            return json.loads(s)
-        except json.JSONDecodeError:
-            pass
-        # Repair common Claude JSON issues
-        import re
-        s = re.sub(r',\s*}', '}', s)  # trailing comma before }
-        s = re.sub(r',\s*]', ']', s)  # trailing comma before ]
-        s = s.replace('\n', ' ')       # newlines inside strings
-        # Fix unescaped quotes inside string values
-        # Try progressively more aggressive fixes
-        try:
-            return json.loads(s)
-        except json.JSONDecodeError:
-            pass
-        # Last resort: extract each story manually won't work, 
-        # so truncate at the last valid closing brace
-        for end_pos in range(len(s) - 1, 0, -1):
-            if s[end_pos] == '}':
-                try:
-                    return json.loads(s[:end_pos + 1])
-                except json.JSONDecodeError:
-                    continue
-        return None
 
-    # Try markdown fenced JSON first
-    if "```" in content:
-        parts = content.split("```")
-        for part in parts:
-            part = part.strip()
-            if part.startswith("json"):
-                part = part[4:].strip()
-            if part.startswith("{"):
-                result = try_parse(part)
-                if result:
-                    return result
-
-    # Try raw JSON extraction
-    if "{" in content:
-        start = content.index("{")
-        end = content.rindex("}") + 1
-        result = try_parse(content[start:end])
-        if result:
-            return result
-
-    # Final attempt on full content
-    result = try_parse(content)
-    if result:
-        return result
-
-    # If all parsing fails, return a minimal valid digest
-    print(f"WARNING: Could not parse Claude response. Raw content length: {len(content)}")
+def build_fallback_digest(articles: list[dict]) -> dict:
+    """If AI curation fails, still deliver the raw articles grouped by category."""
+    by_cat: dict[str, list] = {}
+    for a in articles:
+        by_cat.setdefault(a.get("category", "Market & Industry News"), []).append({
+            "source_name": a.get("source_name", ""), "title": a.get("title", ""), "url": a.get("url", ""),
+            "insight": (a.get("snippet", "") or "")[:200], "score": 5,
+        })
     return {
-        "date": f"Week of {WEEK_AGO} — {TODAY}",
-        "headline_summary": "Digest curation encountered a parsing issue — showing raw results.",
-        "categories": []
+        "headline_summary": "Automated curation was unavailable this week; raw findings below.",
+        "categories": [{"name": c, "stories": st} for c, st in by_cat.items() if st],
     }
 
 
-def build_html(digest: dict) -> str:
-    date_str   = digest.get("date", f"Week of {WEEK_AGO}")
-    headline   = digest.get("headline_summary", "Your weekly INOVUES intelligence briefing.")
-    categories = digest.get("categories", [])
-    total      = sum(len(c.get("stories", [])) for c in categories)
-    active     = sum(1 for c in categories if c.get("stories"))
+# ---------------------------------------------------------------------------
+# EMAIL
+# ---------------------------------------------------------------------------
 
+def _e(x) -> str:
+    return escape(str(x or ""))
+
+
+def _section_bar(title: str, subtitle: str) -> str:
+    return f"""
+  <tr><td style="background:{INK};padding:14px 40px;">
+    <p style="margin:0;font-size:12px;font-weight:700;letter-spacing:2px;color:white;text-transform:uppercase;">{title}</p>
+    <p style="margin:2px 0 0;font-size:11px;color:#9a9a9a;">{subtitle}</p>
+  </td></tr>"""
+
+
+def general_html(digest: dict) -> str:
     cats_html = ""
-    for cat in categories:
+    for cat in digest.get("categories", []):
         stories = cat.get("stories", [])
         if not stories:
             continue
         rows = ""
         for s in sorted(stories, key=lambda x: x.get("score", 0), reverse=True):
-            sc    = s.get("score", 5)
-            color = "#1B9FAF" if sc >= 8 else "#5BB8C4" if sc >= 6 else "#9AD4DB"
+            sc = s.get("score", 5)
+            color = TEAL if sc >= 8 else "#5BB8C4" if sc >= 6 else "#9AD4DB"
             rows += f"""
-            <tr>
-              <td style="padding:16px 0;border-bottom:1px solid #f4f4f4;">
-                <table width="100%" cellpadding="0" cellspacing="0"><tr>
-                  <td width="8" style="vertical-align:top;padding-top:5px;">
-                    <div style="width:8px;height:8px;border-radius:50%;background:{color};"></div>
-                  </td>
-                  <td style="padding-left:12px;">
-                    <p style="margin:0 0 2px;font-size:10px;color:#bbb;text-transform:uppercase;letter-spacing:0.8px;">{s.get('source_name','')}</p>
-                    <a href="{s.get('url','#')}" style="font-size:15px;font-weight:600;color:#1a1a1a;text-decoration:none;line-height:1.4;">{s.get('title','')}</a>
-                    <p style="margin:7px 0 0;font-size:13px;color:#555;line-height:1.6;border-left:2px solid #1B9FAF;padding-left:10px;font-style:italic;">{s.get('insight','')}</p>
-                  </td>
-                  <td width="34" style="vertical-align:top;padding-left:8px;text-align:right;">
-                    <div style="background:{color};color:white;border-radius:4px;padding:3px 6px;font-size:11px;font-weight:700;display:inline-block;">{sc}</div>
-                  </td>
-                </tr></table>
-              </td>
-            </tr>"""
-
+            <tr><td style="padding:16px 0;border-bottom:1px solid #f4f4f4;">
+              <table width="100%" cellpadding="0" cellspacing="0"><tr>
+                <td width="8" style="vertical-align:top;padding-top:5px;"><div style="width:8px;height:8px;border-radius:50%;background:{color};"></div></td>
+                <td style="padding-left:12px;">
+                  <p style="margin:0 0 2px;font-size:10px;color:#bbb;text-transform:uppercase;letter-spacing:0.8px;">{_e(s.get('source_name'))}</p>
+                  <a href="{_e(s.get('url') or '#')}" style="font-size:15px;font-weight:600;color:{INK};text-decoration:none;line-height:1.4;">{_e(s.get('title'))}</a>
+                  <p style="margin:7px 0 0;font-size:13px;color:#555;line-height:1.6;border-left:2px solid {TEAL};padding-left:10px;font-style:italic;">{_e(s.get('insight'))}</p>
+                </td>
+                <td width="34" style="vertical-align:top;padding-left:8px;text-align:right;"><div style="background:{color};color:white;border-radius:4px;padding:3px 6px;font-size:11px;font-weight:700;display:inline-block;">{sc}</div></td>
+              </tr></table>
+            </td></tr>"""
+        name = cat.get("name", "")
         cats_html += f"""
         <tr><td style="padding:24px 0 0;">
-          <p style="margin:0 0 12px;font-size:10px;font-weight:700;letter-spacing:1.8px;color:#1B9FAF;text-transform:uppercase;">{cat.get('emoji','')} {cat.get('name','')}</p>
+          <p style="margin:0 0 12px;font-size:10px;font-weight:700;letter-spacing:1.8px;color:{TEAL};text-transform:uppercase;">{CATEGORY_EMOJI.get(name, FALLBACK_EMOJI)} {_e(name)}</p>
           <table width="100%" cellpadding="0" cellspacing="0">{rows}</table>
         </td></tr>"""
-
     if not cats_html:
-        cats_html = '<tr><td style="padding:32px 0;color:#aaa;font-size:14px;text-align:center;">No stories found this week — check logs for errors.</td></tr>'
+        cats_html = '<tr><td style="padding:24px 0;color:#aaa;font-size:14px;text-align:center;">No general news stories passed the quality bar this week.</td></tr>'
+    return f"""
+  <tr><td style="background:white;padding:4px 40px 28px;">
+    <table width="100%" cellpadding="0" cellspacing="0">{cats_html}</table>
+  </td></tr>"""
+
+
+def _comp_row(label: str, body_html: str) -> str:
+    return f"""
+        <tr>
+          <td width="74" style="vertical-align:top;padding:6px 0;font-size:10px;font-weight:700;letter-spacing:1px;color:#999;text-transform:uppercase;">{label}</td>
+          <td style="vertical-align:top;padding:6px 0;font-size:13px;color:#333;line-height:1.55;">{body_html}</td>
+        </tr>"""
+
+
+def competitor_html(results: list[dict]) -> str:
+    def active(r):
+        return bool(r.get("news") or r.get("so_what") or r.get("error")
+                    or (r.get("linkedin") and not r["linkedin"].startswith("Baseline"))
+                    or (r.get("website") and not r["website"].startswith(("Baseline", "Site blocks"))))
+
+    quiet_txt = '<span style="color:#bbb;">No change</span>'
+    blocks = ""
+    for r in sorted(results, key=lambda r: not active(r)):   # active competitors first, config order kept
+        news_html = ""
+        for n in r.get("news") or []:
+            news_html += (f'<a href="{_e(n.get("url") or "#")}" style="color:{INK};font-weight:600;text-decoration:none;">{_e(n.get("title"))}</a>'
+                          f'<br><span style="color:#666;font-style:italic;">{_e(n.get("insight"))}</span><br>')
+        so_what = (f'<p style="margin:6px 0 4px;font-size:13px;color:#555;border-left:2px solid {TEAL};padding-left:10px;font-style:italic;">{_e(r["so_what"])}</p>'
+                   if r.get("so_what") else "")
+        err = f'<p style="margin:4px 0;font-size:12px;color:#c0392b;">{_e(r["error"])}</p>' if r.get("error") else ""
+        dot = TEAL if active(r) else "#ddd"
+        blocks += f"""
+    <tr><td style="padding:18px 0;border-bottom:1px solid #f0f0f0;">
+      <p style="margin:0;font-size:15px;font-weight:700;color:{INK};"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:{dot};margin-right:8px;"></span>{_e(r['name'])}
+        <span style="font-size:11px;font-weight:400;color:#bbb;">&nbsp;{_e(r.get('domain'))}</span></p>
+      {so_what}{err}
+      <table width="100%" cellpadding="0" cellspacing="0" style="margin-top:4px;">
+        {_comp_row("News", news_html or quiet_txt)}
+        {_comp_row("LinkedIn", _e(r.get("linkedin")) or quiet_txt)}
+        {_comp_row("Website", _e(r.get("website")) or quiet_txt)}
+      </table>
+    </td></tr>"""
+    return f"""
+  <tr><td style="background:white;padding:4px 40px 28px;">
+    <table width="100%" cellpadding="0" cellspacing="0">{blocks}</table>
+  </td></tr>"""
+
+
+def build_html(digest: dict, comp_results: list[dict]) -> str:
+    headline = digest.get("headline_summary", "Your weekly INOVUES intelligence briefing.")
+    total = sum(len(c.get("stories", [])) for c in digest.get("categories", []))
+    n_active = sum(1 for r in comp_results if r.get("news") or r.get("so_what"))
+    general = "" if ONLY_COMPETITORS else (
+        _section_bar("General News", f"{total} stories &middot; relevance scored 1 to 10 by AI") + general_html(digest))
+    comp = (_section_bar("Competitor Watch", f"{len(comp_results)} competitors &middot; {n_active} with activity &middot; news, LinkedIn, website")
+            + competitor_html(comp_results)) if comp_results else ""
 
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"></head>
@@ -443,29 +379,18 @@ def build_html(digest: dict) -> str:
 <table width="100%" cellpadding="0" cellspacing="0" style="background:#efefef;padding:32px 16px;">
 <tr><td align="center"><table width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;">
 
-  <tr><td style="background:#1B9FAF;border-radius:12px 12px 0 0;padding:32px 40px;text-align:center;">
-<p style="margin:0;font-size:10px;letter-spacing:2.5px;color:rgba(255,255,255,0.6);text-transform:uppercase;font-weight:600;">Weekly Intelligence Digest</p>
-    <p style="margin:8px 0 0;font-size:18px;font-weight:700;color:white;">{date_str}</p>
+  <tr><td style="background:{TEAL};border-radius:12px 12px 0 0;padding:32px 40px;text-align:center;">
+    <p style="margin:0;font-size:10px;letter-spacing:2.5px;color:rgba(255,255,255,0.6);text-transform:uppercase;font-weight:600;">Weekly Intelligence Digest</p>
+    <p style="margin:8px 0 0;font-size:18px;font-weight:700;color:white;">Week of {WEEK_AGO} to {TODAY}</p>
   </td></tr>
-
-  <tr><td style="background:#158c99;padding:14px 40px;">
-    <p style="margin:0;font-size:13px;color:rgba(255,255,255,0.9);line-height:1.6;font-style:italic;">"{headline}"</p>
+  <tr><td style="background:{TEAL_DARK};padding:14px 40px;">
+    <p style="margin:0;font-size:13px;color:rgba(255,255,255,0.9);line-height:1.6;font-style:italic;">"{_e(headline)}"</p>
   </td></tr>
-
-  <tr><td style="background:white;padding:11px 40px;border-bottom:1px solid #eee;">
-    <table width="100%" cellpadding="0" cellspacing="0"><tr>
-      <td style="font-size:12px;color:#bbb;">{total} stories · {active} categories</td>
-      <td style="text-align:right;font-size:12px;color:#bbb;">Relevance scored 1–10 by AI</td>
-    </tr></table>
-  </td></tr>
-
-  <tr><td style="background:white;padding:4px 40px 36px;">
-    <table width="100%" cellpadding="0" cellspacing="0">{cats_html}</table>
-  </td></tr>
-
-  <tr><td style="background:#1a1a1a;border-radius:0 0 12px 12px;padding:20px 40px;text-align:center;">
-    <p style="margin:0 0 4px;font-size:11px;color:#555;letter-spacing:1px;text-transform:uppercase;">INOVUES · Adaptive Glazing Shields</p>
-    <p style="margin:0;font-size:10px;color:#444;">Delivered every Monday at 8 AM EST · Powered by Claude AI</p>
+{general}
+{comp}
+  <tr><td style="background:{INK};border-radius:0 0 12px 12px;padding:20px 40px;text-align:center;border-top:1px solid #333;">
+    <p style="margin:0 0 4px;font-size:11px;color:#777;letter-spacing:1px;text-transform:uppercase;">INOVUES &middot; Adaptive Glazing Shields</p>
+    <p style="margin:0;font-size:10px;color:#555;">Delivered every Monday at 8 AM Eastern &middot; Powered by Claude AI</p>
   </td></tr>
 
 </table></td></tr></table>
@@ -474,15 +399,14 @@ def build_html(digest: dict) -> str:
 
 def send_email(html: str, subject: str):
     msg = MIMEMultipart("related")
-    msg["From"]    = f"INOVUES Intelligence <{GMAIL_USER}>"
-    msg["To"]      = ", ".join(RECIPIENTS)
+    msg["From"] = f"INOVUES Intelligence <{GMAIL_USER}>"
+    msg["To"] = ", ".join(RECIPIENTS)
     msg["Subject"] = subject
-
     alt = MIMEMultipart("alternative")
     msg.attach(alt)
     alt.attach(MIMEText(html, "html"))
 
-    # Use port 587 with STARTTLS (ports 25/465 blocked by Hetzner/Railway)
+    # Port 587 with STARTTLS (ports 25/465 are blocked on Hetzner/Railway)
     print("Connecting to smtp.gmail.com:587 via STARTTLS")
     with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as server:
         server.ehlo("localhost")
@@ -490,74 +414,57 @@ def send_email(html: str, subject: str):
         server.ehlo("localhost")
         server.login(GMAIL_USER, GMAIL_APP_PASS)
         server.sendmail(GMAIL_USER, RECIPIENTS, msg.as_string())
-    print(f"✅ Sent to {', '.join(RECIPIENTS)}")
+    print(f"Sent to {', '.join(RECIPIENTS)}")
 
 
-def build_fallback_digest(articles: list[dict]) -> dict:
-    """If AI curation fails, still deliver the raw articles grouped by category
-    so recipients always get the week's findings instead of nothing."""
-    emojis = {
-        "Competitor Intelligence": "🔍",
-        "Market & Industry News": "🏗️",
-        "Commercial Real Estate News": "🏢",
-        "Deals Announced": "🤝",
-        "Utility News": "⚡",
-    }
-    by_cat: dict[str, list] = {}
-    for a in articles:
-        cat = a.get("category", "Market & Industry News")
-        by_cat.setdefault(cat, []).append({
-            "source_name": a.get("source_name", ""),
-            "title": a.get("title", ""),
-            "url": a.get("url", ""),
-            "insight": (a.get("snippet", "") or "")[:200],
-            "score": 5,
-        })
-    categories = [
-        {"name": cat, "emoji": emojis.get(cat, "📰"), "stories": stories}
-        for cat, stories in by_cat.items() if stories
-    ]
-    return {
-        "date": f"Week of {WEEK_AGO} — {TODAY}",
-        "headline_summary": "Automated curation was unavailable this week — raw findings below.",
-        "categories": categories,
-    }
-
+# ---------------------------------------------------------------------------
+# MAIN
+# ---------------------------------------------------------------------------
 
 def main():
-    print(f"🏢 INOVUES Weekly Digest — {datetime.now().strftime('%Y-%m-%d %H:%M')}")
-    print(f"📅 Covering: {WEEK_AGO} → {TODAY}")
-    print("🔍 Searching with Claude web search...")
-    articles = fetch_all()
+    print(f"INOVUES Weekly Digest - {datetime.now().strftime('%Y-%m-%d %H:%M')}  (covering {WEEK_AGO} to {TODAY})")
+    print(f"State dir: {STATE_DIR}  |  preview_only={PREVIEW_ONLY}  only_competitors={ONLY_COMPETITORS}")
+    os.makedirs(STATE_DIR, exist_ok=True)
+    sent_urls = load_sent_urls()
 
-    print("\n🤖 Curating with Claude...")
+    # Section 1: General News
+    digest = {"headline_summary": "", "categories": []}
+    if not ONLY_COMPETITORS:
+        print("\n== Section 1: General News ==")
+        articles = fetch_all(sent_urls)
+        try:
+            digest = curate_with_claude(articles)
+        except Exception as e:
+            print(f"! Curation failed ({e}); sending raw fallback so recipients still get the news.")
+            digest = build_fallback_digest(articles)
+
+    # Section 2: Competitor Watch (a failure here must never block the General News email)
+    print("\n== Section 2: Competitor Watch ==")
     try:
-        digest = curate_with_claude(articles)
+        comp_results = run_competitor_watch(WEEK_AGO, TODAY, INOVUES_CONTEXT, sent_urls)
     except Exception as e:
-        print(f"⚠ Curation failed ({e}) — sending raw fallback digest so recipients still get the news.")
-        digest = build_fallback_digest(articles)
-    total  = sum(len(c.get("stories", [])) for c in digest.get("categories", []))
-    print(f"   → {total} stories selected")
+        print(f"! Competitor Watch failed: {e}")
+        comp_results = []
+    if not digest.get("headline_summary"):
+        digest["headline_summary"] = "Weekly competitor watch."
 
-    print("🎨 Building email...")
-    html = build_html(digest)
+    html = build_html(digest, comp_results)
+    subject = f"INOVUES Weekly Intelligence - {datetime.now().strftime('%b %d, %Y')}"
+    if PREVIEW_ONLY:
+        out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "preview.html")
+        with open(out, "w") as f:
+            f.write(html)
+        print(f"PREVIEW_ONLY: wrote {out}; email NOT sent, URLs NOT logged.")
+        return
 
-    subject = f"INOVUES Weekly Intelligence — {datetime.now().strftime('%b %d, %Y')}"
-    print("📬 Sending...")
     send_email(html, subject)
 
-    # Log all URLs we just sent so they won't appear in future digests
-    sent_urls = set()
-    for cat in digest.get("categories", []):
-        for story in cat.get("stories", []):
-            if story.get("url"):
-                sent_urls.add(story["url"])
-    with open(SENT_URLS_LOG, "a") as f:
-        for url in sent_urls:
-            f.write(url + "\n")
-    print(f"   → Logged {len(sent_urls)} URLs to prevent future duplicates")
+    # Log every URL we just sent so it won't appear again in later weeks
+    sent = {s["url"] for c in digest.get("categories", []) for s in c.get("stories", []) if s.get("url")}
+    sent |= {n["url"] for r in comp_results for n in (r.get("news") or []) if n.get("url")}
+    log_sent_urls(sent)
+    print(f"Logged {len(sent)} URLs to prevent repeats. Done.")
 
-    print("✅ Done!")
 
 if __name__ == "__main__":
     main()
