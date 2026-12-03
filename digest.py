@@ -7,12 +7,16 @@ Two sections, sent every Monday:
   2. COMPETITOR WATCH - for each competitor (see competitors.py): news, LinkedIn/company changes
                         (Apollo + web search) and website changes (compared to last week).
 
+Email: sent with the Gmail API over HTTPS when GMAIL_CLIENT_ID / GMAIL_CLIENT_SECRET / GMAIL_REFRESH_TOKEN
+are set (Railway blocks SMTP below the Pro plan). Without them it falls back to Gmail SMTP + app password.
+
 Env flags for testing:
   PREVIEW_ONLY=1        write preview.html, do not send the email
   ONLY_COMPETITORS=1    skip the General News section (fast test of Competitor Watch)
   RECIPIENTS=a@b.com    override who gets the email
 """
 
+import base64
 import json
 import os
 import smtplib
@@ -23,6 +27,7 @@ from email.mime.text import MIMEText
 from html import escape
 from urllib.parse import urlparse
 
+import requests
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -32,6 +37,9 @@ from competitors import STATE_DIR, run_competitor_watch                # noqa: E
 
 GMAIL_USER     = os.environ.get("GMAIL_USER", "")
 GMAIL_APP_PASS = os.environ.get("GMAIL_APP_PASS", "")
+GMAIL_CLIENT_ID     = os.environ.get("GMAIL_CLIENT_ID", "")       # Gmail API (HTTPS); same keys as the bid-filter
+GMAIL_CLIENT_SECRET = os.environ.get("GMAIL_CLIENT_SECRET", "")
+GMAIL_REFRESH_TOKEN = os.environ.get("GMAIL_REFRESH_TOKEN", "")
 RECIPIENTS     = [r.strip() for r in os.environ.get("RECIPIENTS", GMAIL_USER).split(",") if r.strip()]
 PREVIEW_ONLY     = os.environ.get("PREVIEW_ONLY", "") == "1"
 ONLY_COMPETITORS = os.environ.get("ONLY_COMPETITORS", "") == "1"
@@ -397,16 +405,24 @@ def build_html(digest: dict, comp_results: list[dict]) -> str:
 </body></html>"""
 
 
-def send_email(html: str, subject: str):
-    msg = MIMEMultipart("related")
-    msg["From"] = f"INOVUES Intelligence <{GMAIL_USER}>"
-    msg["To"] = ", ".join(RECIPIENTS)
-    msg["Subject"] = subject
-    alt = MIMEMultipart("alternative")
-    msg.attach(alt)
-    alt.attach(MIMEText(html, "html"))
+def _gmail_api_send(msg) -> None:
+    """Send with the Gmail API over HTTPS. The From address must be the account the refresh token belongs to."""
+    tok = requests.post("https://oauth2.googleapis.com/token", timeout=20, data={
+        "client_id": GMAIL_CLIENT_ID, "client_secret": GMAIL_CLIENT_SECRET,
+        "refresh_token": GMAIL_REFRESH_TOKEN, "grant_type": "refresh_token"})
+    if tok.status_code >= 400:
+        print(f"Gmail token refresh failed {tok.status_code}: {tok.text[:300]}")
+        tok.raise_for_status()
+    raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
+    r = requests.post("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", timeout=30,
+                      headers={"Authorization": f"Bearer {tok.json()['access_token']}"}, json={"raw": raw})
+    if r.status_code >= 400:
+        print(f"Gmail API send failed {r.status_code}: {r.text[:300]}")
+        r.raise_for_status()
 
-    # Port 587 with STARTTLS (ports 25/465 are blocked on Hetzner/Railway)
+
+def _smtp_send(msg) -> None:
+    """Fallback: Gmail SMTP on port 587 with STARTTLS (works on Hetzner; blocked on Railway below Pro)."""
     print("Connecting to smtp.gmail.com:587 via STARTTLS")
     with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as server:
         server.ehlo("localhost")
@@ -414,6 +430,22 @@ def send_email(html: str, subject: str):
         server.ehlo("localhost")
         server.login(GMAIL_USER, GMAIL_APP_PASS)
         server.sendmail(GMAIL_USER, RECIPIENTS, msg.as_string())
+
+
+def send_email(html: str, subject: str):
+    msg = MIMEMultipart("related")
+    msg["From"] = f"INOVUES Intelligence <{GMAIL_USER}>"
+    msg["To"] = ", ".join(RECIPIENTS)
+    msg["Subject"] = subject
+    alt = MIMEMultipart("alternative")
+    msg.attach(alt)
+    alt.attach(MIMEText(html, "html", "utf-8"))
+
+    if GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET and GMAIL_REFRESH_TOKEN:
+        print("Sending via Gmail API (HTTPS)")
+        _gmail_api_send(msg)
+    else:
+        _smtp_send(msg)
     print(f"Sent to {', '.join(RECIPIENTS)}")
 
 

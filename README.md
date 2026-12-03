@@ -51,7 +51,11 @@ If the volume is lost, the next run is a new baseline. Nothing breaks.
 
 ## Environment variables
 
-See `.env.example`. Secrets (Anthropic key, Gmail app password, Apollo key) go into Railway > Variables.
+See `.env.example`. Secrets (Anthropic key, Gmail API keys, Apollo key) go into Railway > Variables.
+
+**Email sending:** Railway blocks SMTP below the Pro plan, so the digest sends with the **Gmail API over HTTPS**
+from marketing@inovues.com, using the same 3 Google keys as the inovues-bid-filter service
+(`GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN`). Without them it falls back to SMTP.
 
 ## Test without sending
 
