@@ -9,15 +9,17 @@ Runs as a **Railway cron service** (it moved from the Hetzner server in Dec 2026
 Industry & Adjacent Tech, Market & Industry News, Commercial Real Estate News, Deals Announced, Utility News.
 Each story gets an "INOVUES angle" and a 1 to 10 score. Up to 8 stories, score 4 or higher only.
 
-**2. Competitor Watch**: for each competitor in `competitors.py`:
+**2. Competitor Watch**: for each competitor in `competitors.py`, over the **last 7 days**:
 
 | Check | How | Compared to |
 |---|---|---|
-| News | Claude web search, last 7 days | URLs already sent (never repeats) |
-| LinkedIn | Apollo company data (headcount, open jobs, funding, description) + web search for public LinkedIn posts | Last week's Apollo snapshot |
-| Website | Sitemap (all public pages) + text of key pages | Last week's snapshot |
+| News | Claude web search, last 7 days | URLs already sent in live runs (never repeats) |
+| LinkedIn | Apollo company data (headcount, open jobs, funding, description) + web search for public LinkedIn posts | Snapshot at least 6 days old |
+| Website | Sitemap (all public pages + their last-changed dates) + text of key pages | Snapshot at least 6 days old; sitemap dates in the last 7 days |
 
-The first run only saves a baseline. Changes show from the second run on.
+**Only real activity is shown.** Competitors with nothing new are left out; a quiet week shows one line.
+Each run saves a snapshot; the bot compares to the newest snapshot that is at least 6 days old, so extra
+test runs never shorten the window. Sitemap lists are only compared when both reads were complete.
 
 Competitors: LuxWall, Alpen (WinSert), Indow (IndowPRO), State Energy Group (NovaVu, formerly Intelligent
 Energy Group), WexEnergy (WexWindows), Thermolite (RetroWAL), QUANTA Technologies, Larson (Commercial Insider).
@@ -44,10 +46,10 @@ If a site blocks bots (for example Larson), the bot uses web search for new page
 ## State (memory between runs)
 
 `STATE_DIR` (Railway volume at `/data`) holds:
-- `sent_urls.log`: every URL already emailed
-- `competitors/<name>.json`: last week's sitemap, key-page text, Apollo snapshot and job titles
+- `sent_urls_live.log`: every URL already emailed in live runs (test runs never write here)
+- `competitors/<name>.json`: a history of snapshots (sitemap, key-page text, Apollo data, job titles), kept 21 days
 
-If the volume is lost, the next run is a new baseline. Nothing breaks.
+If the volume is lost, the bot starts a new history. Nothing breaks.
 
 ## Environment variables
 
@@ -57,7 +59,10 @@ See `.env.example`. Secrets (Anthropic key, Gmail API keys, Apollo key) go into 
 from marketing@inovues.com, using the same 3 Google keys as the inovues-bid-filter service
 (`GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN`). Without them it falls back to SMTP.
 
-## Test without sending
+## Test runs
+
+Set `TEST_MODE=1` on Railway for a test send: the subject gets "[TEST]" and sent links are not recorded,
+so the real recipients still get those stories later. Remove it again before going live.
 
 ```bash
 PREVIEW_ONLY=1 ONLY_COMPETITORS=1 python digest.py   # fast: competitors only, writes preview.html

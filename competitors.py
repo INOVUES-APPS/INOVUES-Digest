@@ -8,7 +8,9 @@ For each competitor, every week:
   3. WEBSITE   - the sitemap (list of all pages) and the text of a few key pages, compared to last week.
                  Sites that block bots get a web search for new pages instead (we never bypass a block).
 
-State (last week's copy of everything) lives in STATE_DIR/competitors/<slug>.json.
+State lives in STATE_DIR/competitors/<slug>.json as a short HISTORY of snapshots (one per run).
+Each run compares to the newest snapshot that is at least REF_MIN_AGE_DAYS old, so extra test runs
+never shorten the look-back window. Sitemap <lastmod> dates also flag pages changed in the last 7 days.
 On Railway, STATE_DIR is a mounted volume so it survives between runs.
 """
 
@@ -18,7 +20,7 @@ import os
 import re
 import time
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib import robotparser
 from urllib.parse import urljoin, urlparse, urlunparse
 
@@ -33,6 +35,7 @@ from ai import CALL_GAP_SECONDS, ask_claude_json, search_with_claude
 
 # To add a competitor: copy one block. "pages" = key pages to watch (the homepage is always watched).
 # Leave "pages" out and the bot picks pages from the homepage menu by itself.
+# "ignore" = URL parts to skip in the sitemap (SEO city pages and similar noise).
 COMPETITORS = [
     {"name": "LuxWall",
      "domain": "luxwall.com",
@@ -70,6 +73,7 @@ COMPETITORS = [
      "domain": "quantapanel.com",
      "site": "https://www.quantapanel.com/",
      "pages": ["/interior-low-e-storm-windows", "/product-comparison", "/quantapanel-700-series"],
+     "ignore": ["/storm-windows/"],       # ~2,400 SEO city landing pages
      "about": "QUANTAPANEL interior and exterior architectural low-e storm windows, AERC certified"},
     {"name": "Larson (Commercial Insider)",
      "domain": "larsondoors.com",
@@ -79,10 +83,14 @@ COMPETITORS = [
 
 BOT_UA = "INOVUES-Digest-Bot/1.0"          # honest bot name; we obey robots.txt and never fake a browser
 HTTP_TIMEOUT = 20
-MAX_SITEMAP_URLS = 5000                   # cap for very large sites
-MAX_CHILD_SITEMAPS = 25
+MAX_SITEMAP_URLS = 10000                  # cap for very large sites
+MAX_CHILD_SITEMAPS = 60
 MAX_EXTRA_PAGES = 4                       # key pages to watch besides the homepage
 PAGE_TEXT_CAP = 60_000                    # chars kept per page
+LOOKBACK_DAYS = 7                         # the Competitor Watch window
+REF_MIN_AGE_DAYS = 6                      # compare to a snapshot at least this old (weekly run = 7 days)
+HISTORY_KEEP_DAYS = 21                    # drop snapshots older than this
+HISTORY_MAX = 20                          # enough that test runs never push out the week-old copy
 KEY_PAGE_WORDS = ["news", "press", "blog", "media", "insight", "product", "commercial",
                   "solution", "project", "case-stud", "resource"]
 
@@ -113,10 +121,39 @@ def state_path(comp: dict) -> str:
 
 def load_state(comp: dict) -> dict:
     p = state_path(comp)
-    if os.path.exists(p):
-        with open(p) as f:
-            return json.load(f)
-    return {}
+    if not os.path.exists(p):
+        return {"history": []}
+    with open(p) as f:
+        state = json.load(f)
+    if "history" not in state:   # migrate the v1 format (one flat snapshot) into a 1-entry history
+        old = {k: state.get(k) for k in ("sitemap", "pages", "apollo", "jobs")}
+        old["ts"] = state.get("last_run") or datetime.now(timezone.utc).isoformat(timespec="seconds")
+        old["sitemap_complete"] = False   # read with older rules (images, caps): never compare against it
+        state = {"history": [old] if any(v for k, v in old.items() if k != "ts") else []}
+    return state
+
+
+def _age_days(entry: dict, now: datetime) -> float:
+    try:
+        return (now - datetime.fromisoformat(entry["ts"])).total_seconds() / 86400
+    except (KeyError, ValueError, TypeError):
+        return 0.0
+
+
+def pick_reference(history: list, now: datetime):
+    """The snapshot to compare against: the newest one at least REF_MIN_AGE_DAYS old.
+    If none is that old yet, the oldest one we have (best available). None if there is no history."""
+    if not history:
+        return None
+    old_enough = [h for h in history if _age_days(h, now) >= REF_MIN_AGE_DAYS]
+    if old_enough:
+        return max(old_enough, key=lambda h: h["ts"])
+    return min(history, key=lambda h: h["ts"])
+
+
+def prune_history(history: list, now: datetime) -> list:
+    keep = [h for h in history if _age_days(h, now) <= HISTORY_KEEP_DAYS]
+    return sorted(keep, key=lambda h: h["ts"])[-HISTORY_MAX:]
 
 
 def save_state(comp: dict, state: dict) -> None:
@@ -189,38 +226,75 @@ def _sitemap_roots(site: str) -> list[list[str]]:
 
 
 def _parse_sitemap(xml_text: str):
-    """Return (page_urls, child_sitemap_urls) from one sitemap XML."""
+    """Return ([(page_url, lastmod_or_None)], child_sitemap_urls) from one sitemap XML."""
     pages, children = [], []
     try:
         root = ET.fromstring(xml_text.encode("utf-8", "ignore"))
     except ET.ParseError:
         return pages, children
-    tag = root.tag.split("}")[-1]
-    for loc in root.iter():
-        if loc.tag.split("}")[-1] == "loc" and loc.text:
-            (children if tag == "sitemapindex" else pages).append(loc.text.strip())
+    is_index = root.tag.split("}")[-1] == "sitemapindex"
+    for entry in root:
+        loc = lastmod = None
+        for child in entry:
+            name = child.tag.split("}")[-1]
+            if name == "loc" and child.text:
+                loc = child.text.strip()
+            elif name == "lastmod" and child.text:
+                lastmod = child.text.strip()[:10]     # YYYY-MM-DD
+        if loc:
+            if is_index:
+                children.append(loc)
+            else:
+                pages.append((loc, lastmod))
     return pages, children
 
 
-def get_sitemap_urls(site: str):
-    """All page URLs from the site's sitemap(s). Returns a sorted list, or None if no sitemap was readable."""
+def get_sitemap(site: str, ignore=()):
+    """All page URLs from the site's sitemap(s) plus their lastmod dates.
+    Returns (sorted_urls, {url: 'YYYY-MM-DD'}, complete), or (None, {}, False) if no sitemap was readable.
+    complete=False when a part failed to load (timeout, 5xx, 429) or a cap was hit, so a page list that is
+    only partly read is never mistaken for "removed pages". A clean 404 means the part does not exist."""
     for roots in _sitemap_roots(site):
-        queue, seen_maps, urls, read_any = list(roots), set(), set(), False
-        while queue and len(seen_maps) < MAX_CHILD_SITEMAPS and len(urls) < MAX_SITEMAP_URLS:
+        queue, seen_maps, urls, lastmods = list(roots), set(), set(), {}
+        read_any, complete = False, True
+        while queue:
+            if len(seen_maps) >= MAX_CHILD_SITEMAPS or len(urls) >= MAX_SITEMAP_URLS:
+                complete = False
+                break
             sm = queue.pop(0)
             if sm in seen_maps:
                 continue
             seen_maps.add(sm)
+            if "image" in urlparse(sm).path.lower():      # image sitemaps list pictures, not pages
+                continue
             code, text = polite_get(sm)
+            if code in (404, 410):
+                continue
             if code != 200 or "<" not in (text or ""):
+                complete = False
                 continue
             pages, children = _parse_sitemap(text)
             read_any = read_any or bool(pages or children)
-            urls.update(norm_url(u) for u in pages)
-            queue.extend(c for c in children if c not in seen_maps)
+            for loc, lastmod in pages:
+                u = norm_url(loc)
+                if any(part in u for part in ignore):
+                    continue
+                urls.add(u)
+                if lastmod:
+                    lastmods[u] = lastmod
+            queue.extend(ch for ch in children if ch not in seen_maps)
         if read_any:
-            return sorted(urls)[:MAX_SITEMAP_URLS]
-    return None
+            return sorted(urls)[:MAX_SITEMAP_URLS], lastmods, complete
+    return None, {}, False
+
+
+def recently_updated(urls: list, lastmods: dict, since: str):
+    """Pages whose sitemap lastmod is on/after `since` (YYYY-MM-DD).
+    Some sites stamp every page with today's date; if that looks like the case, ignore lastmod."""
+    recent = sorted(u for u in urls if lastmods.get(u, "") >= since)
+    if len(recent) > max(20, 0.3 * len(urls)):
+        return [], f"ignored sitemap dates ({len(recent)} of {len(urls)} pages look auto-stamped)"
+    return recent[:25], ""
 
 
 def page_text(html: str) -> str:
@@ -285,11 +359,13 @@ def diff_lines(old: str, new: str, cap: int = 40):
     return added[:cap], removed[:cap]
 
 
-def check_website(comp: dict, state: dict) -> dict:
-    """Snapshot the site and compare to last week. Returns a dict of raw changes for Claude to summarize."""
+def check_website(comp: dict, ref: dict | None, ref_sitemap: dict | None, snap: dict, since: str) -> dict:
+    """Take today's website snapshot (written into `snap`) and compare it to the reference snapshots:
+    `ref` for page text, `ref_sitemap` (a snapshot with a complete sitemap) for new/removed pages."""
     site = comp["site"]
-    out = {"blocked": False, "baseline": False, "new_pages": [], "removed_pages": [],
+    out = {"blocked": False, "new_pages": [], "removed_pages": [], "updated_last_7_days": [],
            "page_changes": [], "sitemap_count": None, "notes": []}
+    ref = ref or {}
 
     code, home = polite_get(site)
     if code is None and home in ("blocked", "disallowed by robots.txt"):
@@ -300,24 +376,30 @@ def check_website(comp: dict, state: dict) -> dict:
         out["notes"].append(f"homepage returned {code or home}")
         home = ""
 
-    # 1) sitemap = list of all public pages
-    urls = get_sitemap_urls(site)
-    old_urls = state.get("sitemap")
+    # 1) sitemap = list of all public pages (+ lastmod dates)
+    ignore = comp.get("ignore", ())
+    urls, lastmods, complete = get_sitemap(site, ignore)
     if urls is not None:
+        snap["sitemap"], snap["sitemap_complete"] = urls, complete
         out["sitemap_count"] = len(urls)
-        if old_urls is None:
-            out["baseline"] = True
-        else:
-            out["new_pages"] = sorted(set(urls) - set(old_urls))[:25]
-            out["removed_pages"] = sorted(set(old_urls) - set(urls))[:25]
-        state["sitemap"] = urls
+        if not complete:
+            out["notes"].append("sitemap only partly read today; new/removed pages not compared")
+        old_urls = (ref_sitemap or {}).get("sitemap")
+        if old_urls is not None and complete:
+            old_urls = {u for u in old_urls if not any(part in u for part in ignore)}
+            out["new_pages"] = sorted(set(urls) - old_urls)[:25]
+            out["removed_pages"] = sorted(old_urls - set(urls))[:25]
+        recent, note = recently_updated(urls, lastmods, since)
+        out["updated_last_7_days"] = [u for u in recent if u not in out["new_pages"]]
+        if note:
+            out["notes"].append(note)
     else:
         out["notes"].append("no readable sitemap")
 
     # 2) text of key pages
+    old_pages = ref.get("pages") or {}
     pages = pick_key_pages(comp, home)
-    old_pages = state.get("pages", {})
-    new_pages = {}
+    snap["pages"] = {}
     for url in pages:
         if url == norm_url(site):
             if not looks_html(home):
@@ -328,24 +410,16 @@ def check_website(comp: dict, state: dict) -> dict:
             if c == 404 and not url.endswith("/"):
                 c, html = polite_get(url + "/")      # some sites (WordPress) need the trailing slash
             if c != 200 or not looks_html(html):
-                if old_pages:
+                if url in old_pages:
+                    snap["pages"][url] = old_pages[url]   # keep the old copy so one bad day does not reset it
                     out["notes"].append(f"could not read {url} ({c or html})")
                 continue
             text = page_text(html)
-        new_pages[url] = text
+        snap["pages"][url] = text
         if url in old_pages:
             added, removed = diff_lines(old_pages[url], text)
             if added or removed:
                 out["page_changes"].append({"url": url, "added": added, "removed": removed})
-        elif old_pages:
-            out["notes"].append(f"started watching {url}")
-    if not old_pages and new_pages:
-        out["baseline"] = True
-    # keep last week's copy of pages we could not fetch today, so a blip does not reset the baseline
-    for url, text in old_pages.items():
-        new_pages.setdefault(url, text)
-    state["pages"] = new_pages
-    out["watched_pages"] = pages
     return out
 
 
@@ -395,32 +469,27 @@ def apollo_jobs(org_id: str) -> list[dict] | None:
     return [{"title": j.get("title", ""), "url": j.get("url", ""), "city": j.get("city") or ""} for j in jobs]
 
 
-def check_apollo(org: dict | None, state: dict) -> dict:
-    """Compare Apollo company fields and open jobs to last week."""
-    out = {"available": bool(org), "baseline": False, "field_changes": [], "new_jobs": [],
-           "closed_jobs": [], "snapshot": {}}
+def check_apollo(org: dict | None, ref: dict | None, snap: dict) -> dict:
+    """Compare Apollo company fields and open jobs to the reference snapshot."""
+    out = {"available": bool(org), "field_changes": [], "new_jobs": [], "closed_jobs": []}
     if not org:
         return out
-    snap = {k: org.get(k) for k in APOLLO_FIELDS}
-    out["snapshot"] = snap
-    old = state.get("apollo")
-    if old is None:
-        out["baseline"] = True
-    else:
+    ref = ref or {}
+    now_fields = {k: org.get(k) for k in APOLLO_FIELDS}
+    snap["apollo"] = now_fields
+    old = ref.get("apollo")
+    if old:
         for k, label in APOLLO_FIELDS.items():
-            if old.get(k) != snap.get(k) and snap.get(k) not in (None, ""):
-                out["field_changes"].append({"field": label, "old": old.get(k), "new": snap.get(k)})
-    state["apollo"] = snap
+            if old.get(k) != now_fields.get(k) and now_fields.get(k) not in (None, ""):
+                out["field_changes"].append({"field": label, "old": old.get(k), "new": now_fields.get(k)})
 
     jobs = apollo_jobs(org.get("id"))
     if jobs is not None:
-        old_jobs = state.get("jobs")
         titles = sorted({j["title"] for j in jobs if j["title"]})
-        out["open_jobs"] = titles
-        if old_jobs is not None:
-            out["new_jobs"] = sorted(set(titles) - set(old_jobs))
-            out["closed_jobs"] = sorted(set(old_jobs) - set(titles))
-        state["jobs"] = titles
+        snap["jobs"] = titles
+        if ref.get("jobs") is not None:
+            out["new_jobs"] = sorted(set(titles) - set(ref["jobs"]))
+            out["closed_jobs"] = sorted(set(ref["jobs"]) - set(titles))
     return out
 
 
@@ -470,21 +539,20 @@ def _summarize(comp: dict, signals: dict, week_ago: str, today: str, inovues_con
 {inovues_context}
 
 Competitor: {comp['name']} ({comp['domain']}): {comp['about']}
-Period: {week_ago} to {today}.
+Period: the last 7 days, {week_ago} to {today}. Website and company-data changes are measured against a
+snapshot from {signals.get('compared_to', 'the previous run')}.
 
 Raw signals collected this week (JSON):
 {json.dumps(signals, indent=1, default=str)[:24000]}
 
-Rules:
-- "news": only real news from this period that is about THIS company. Drop duplicates, old items, unrelated
+Report ONLY things that actually happened. If a field has nothing real, return an empty string or empty list.
+- "news": only real news from this period about THIS company. Drop duplicates, old items, unrelated
   companies, and pure SEO. For each: title, url, and a 1-sentence "insight" (what it means for INOVUES).
-- "linkedin": 1-2 plain sentences on what changed on their LinkedIn/company profile: headcount, new or closed
-  job openings, funding, description, notable posts. Use the numbers given (keep any math exactly as given).
-  If it is a baseline week, state the current numbers. Empty string if nothing to report.
-- "website": 1-2 plain sentences on what changed on their website: new or removed pages (say what the pages are
-  about), and real content changes on key pages (new product, new claim, new project, price, partner).
-  IGNORE noise: dates, counters, rotating testimonials, cookie text, tiny wording edits. If it is a baseline
-  week, say "Baseline saved; changes show from next week." Empty string if nothing meaningful changed.
+- "linkedin": 1-2 plain sentences on real changes: headcount change, new or closed job openings, funding,
+  new description, notable LinkedIn posts from this week. Use the numbers given and keep any math exactly as given.
+- "website": 1-2 plain sentences on real website changes: new or removed pages (say what they are about),
+  pages updated in the last 7 days, and real content changes on key pages (new product, claim, project, price,
+  partner). IGNORE noise: dates, counters, rotating testimonials, cookie text, tiny wording edits.
 - "so_what": one short sentence on the business meaning for INOVUES, or empty string if nothing happened.
 - Plain words. No em dashes. Do not invent facts that are not in the signals.
 
@@ -500,11 +568,11 @@ Return ONLY JSON:
 
 
 def _has_signal(s: dict) -> bool:
-    w, a = s["website"], s["apollo"]
+    w, a, q = s["website"], s["apollo"], s["search"]
     return bool(
-        s["search"].get("news") or s["search"].get("linkedin") or s["search"].get("site_pages")
-        or w.get("new_pages") or w.get("removed_pages") or w.get("page_changes") or w.get("baseline")
-        or a.get("field_changes") or a.get("new_jobs") or a.get("closed_jobs") or a.get("baseline")
+        q.get("news") or q.get("linkedin") or q.get("site_pages")
+        or w.get("new_pages") or w.get("removed_pages") or w.get("updated_last_7_days") or w.get("page_changes")
+        or a.get("field_changes") or a.get("new_jobs") or a.get("closed_jobs")
     )
 
 
@@ -513,19 +581,24 @@ def _has_signal(s: dict) -> bool:
 # ---------------------------------------------------------------------------
 
 def run_competitor_watch(week_ago: str, today: str, inovues_context: str, sent_urls: set) -> list[dict]:
-    """Run all checks for all competitors. Returns one result dict per competitor for the email."""
+    """Run all checks for all competitors. Returns one result dict per competitor for the email.
+    A result with empty news/linkedin/website/so_what means: nothing happened (the email hides it)."""
     print(f"  Apollo: {'on' if APOLLO_API_KEY else 'OFF (no APOLLO_API_KEY)'}  |  state: {STATE_DIR}")
+    now = datetime.now(timezone.utc)
+    since = (now - timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d")
     orgs = apollo_bulk_enrich([c["domain"] for c in COMPETITORS])
     results = []
     for comp in COMPETITORS:
         print(f"  [Competitor] {comp['name']}")
         state = load_state(comp)
-        first_run = not state
+        ref = pick_reference(state["history"], now)
+        ref_sitemap = pick_reference([h for h in state["history"] if h.get("sitemap_complete")], now)
+        snap = {"ts": now.isoformat(timespec="seconds")}
         result = {"name": comp["name"], "domain": comp["domain"], "news": [], "linkedin": "",
                   "website": "", "so_what": "", "error": ""}
         try:
-            website = check_website(comp, state)
-            apollo = check_apollo(orgs.get(comp["domain"]), state)
+            website = check_website(comp, ref, ref_sitemap, snap, since)
+            apollo = check_apollo(orgs.get(comp["domain"]), ref, snap)
             search = _web_searches(comp, week_ago, website["blocked"])
             # drop news we already sent in earlier weeks
             search["news"] = [n for n in search.get("news", []) if n.get("url") not in sent_urls]
@@ -535,26 +608,20 @@ def run_competitor_watch(week_ago: str, today: str, inovues_context: str, sent_u
                 if ch["field"] == "Headcount":
                     ch["math"] = headcount_line(ch)
 
-            signals = {"first_run": first_run, "website": website, "apollo": apollo, "search": search}
+            compared_to = (f"{ref['ts'][:10]} ({_age_days(ref, now):.1f} days ago)" if ref
+                           else "nothing yet (first run; only news, posts and sitemap dates count)")
+            print(f"    compared to: {compared_to}")
+            signals = {"compared_to": compared_to, "website": website, "apollo": apollo, "search": search}
+            summary = {}
             if _has_signal(signals):
                 summary = _summarize(comp, signals, week_ago, today, inovues_context)
                 time.sleep(CALL_GAP_SECONDS)
-            else:
-                summary = {}
             result.update({k: summary.get(k) or result[k] for k in ("news", "linkedin", "website", "so_what")})
-            # facts we can state without the model, in case the summary call failed
-            if not result["website"] and website.get("baseline"):
-                result["website"] = "Baseline saved; changes show from next week."
-            if not result["website"] and website.get("blocked"):
-                result["website"] = "Site blocks bots. No new pages found by web search."
-            if not result["linkedin"] and apollo.get("baseline") and apollo.get("snapshot", {}).get("estimated_num_employees"):
-                n_jobs = len(apollo.get("open_jobs", []))
-                result["linkedin"] = (f"Baseline: {apollo['snapshot']['estimated_num_employees']} employees, "
-                                      f"{n_jobs} open jobs. Changes show from next week.")
-            state["last_run"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+            state["history"] = prune_history(state["history"] + [snap], now)
             save_state(comp, state)
         except Exception as e:
             print(f"    ! {comp['name']} failed: {e}")
-            result["error"] = "Check failed this week; see logs."
+            result["error"] = "check failed (see logs)"
         results.append(result)
     return results

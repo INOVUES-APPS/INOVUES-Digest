@@ -11,6 +11,7 @@ Email: sent with the Gmail API over HTTPS when GMAIL_CLIENT_ID / GMAIL_CLIENT_SE
 are set (Railway blocks SMTP below the Pro plan). Without them it falls back to Gmail SMTP + app password.
 
 Env flags for testing:
+  TEST_MODE=1           subject gets "[TEST]" and sent links are NOT recorded (so real recipients still get them)
   PREVIEW_ONLY=1        write preview.html, do not send the email
   ONLY_COMPETITORS=1    skip the General News section (fast test of Competitor Watch)
   RECIPIENTS=a@b.com    override who gets the email
@@ -43,10 +44,12 @@ GMAIL_REFRESH_TOKEN = os.environ.get("GMAIL_REFRESH_TOKEN", "")
 RECIPIENTS     = [r.strip() for r in os.environ.get("RECIPIENTS", GMAIL_USER).split(",") if r.strip()]
 PREVIEW_ONLY     = os.environ.get("PREVIEW_ONLY", "") == "1"
 ONLY_COMPETITORS = os.environ.get("ONLY_COMPETITORS", "") == "1"
+TEST_MODE        = os.environ.get("TEST_MODE", "") == "1"
 
 TODAY    = datetime.now().strftime("%B %d, %Y")
 WEEK_AGO = (datetime.now() - timedelta(days=7)).strftime("%B %d, %Y")
-SENT_URLS_LOG = os.path.join(STATE_DIR, "sent_urls.log")
+# Links already emailed in LIVE runs (test runs never write here). New file name = clean start on Railway.
+SENT_URLS_LOG = os.path.join(STATE_DIR, "sent_urls_live.log")
 
 # Diversity + quality guards (added after the window-film digest incident)
 MAX_PER_DOMAIN = 2          # no single site may supply more than this many stories
@@ -338,34 +341,42 @@ def _comp_row(label: str, body_html: str) -> str:
         </tr>"""
 
 
-def competitor_html(results: list[dict]) -> str:
-    def active(r):
-        return bool(r.get("news") or r.get("so_what") or r.get("error")
-                    or (r.get("linkedin") and not r["linkedin"].startswith("Baseline"))
-                    or (r.get("website") and not r["website"].startswith(("Baseline", "Site blocks"))))
+def comp_active(r: dict) -> bool:
+    """A competitor is shown only if something actually happened."""
+    return bool(r.get("news") or r.get("linkedin") or r.get("website") or r.get("so_what"))
 
-    quiet_txt = '<span style="color:#bbb;">No change</span>'
+
+def competitor_html(results: list[dict]) -> str:
     blocks = ""
-    for r in sorted(results, key=lambda r: not active(r)):   # active competitors first, config order kept
-        news_html = ""
-        for n in r.get("news") or []:
-            news_html += (f'<a href="{_e(n.get("url") or "#")}" style="color:{INK};font-weight:600;text-decoration:none;">{_e(n.get("title"))}</a>'
-                          f'<br><span style="color:#666;font-style:italic;">{_e(n.get("insight"))}</span><br>')
+    for r in [r for r in results if comp_active(r)]:
+        rows = ""
+        if r.get("news"):
+            news_html = "".join(
+                f'<a href="{_e(n.get("url") or "#")}" style="color:{INK};font-weight:600;text-decoration:none;">{_e(n.get("title"))}</a>'
+                f'<br><span style="color:#666;font-style:italic;">{_e(n.get("insight"))}</span><br>'
+                for n in r["news"])
+            rows += _comp_row("News", news_html)
+        if r.get("linkedin"):
+            rows += _comp_row("LinkedIn", _e(r["linkedin"]))
+        if r.get("website"):
+            rows += _comp_row("Website", _e(r["website"]))
         so_what = (f'<p style="margin:6px 0 4px;font-size:13px;color:#555;border-left:2px solid {TEAL};padding-left:10px;font-style:italic;">{_e(r["so_what"])}</p>'
                    if r.get("so_what") else "")
-        err = f'<p style="margin:4px 0;font-size:12px;color:#c0392b;">{_e(r["error"])}</p>' if r.get("error") else ""
-        dot = TEAL if active(r) else "#ddd"
         blocks += f"""
     <tr><td style="padding:18px 0;border-bottom:1px solid #f0f0f0;">
-      <p style="margin:0;font-size:15px;font-weight:700;color:{INK};"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:{dot};margin-right:8px;"></span>{_e(r['name'])}
+      <p style="margin:0;font-size:15px;font-weight:700;color:{INK};"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:{TEAL};margin-right:8px;"></span>{_e(r['name'])}
         <span style="font-size:11px;font-weight:400;color:#bbb;">&nbsp;{_e(r.get('domain'))}</span></p>
-      {so_what}{err}
-      <table width="100%" cellpadding="0" cellspacing="0" style="margin-top:4px;">
-        {_comp_row("News", news_html or quiet_txt)}
-        {_comp_row("LinkedIn", _e(r.get("linkedin")) or quiet_txt)}
-        {_comp_row("Website", _e(r.get("website")) or quiet_txt)}
+      {so_what}
+      <table width="100%" cellpadding="0" cellspacing="0" style="margin-top:4px;">{rows}
       </table>
     </td></tr>"""
+    if not blocks:
+        blocks = ('<tr><td style="padding:20px 0;color:#aaa;font-size:14px;text-align:center;">'
+                  'No competitor activity in the last 7 days.</td></tr>')
+    failed = [r["name"] for r in results if r.get("error")]
+    if failed:
+        blocks += (f'<tr><td style="padding:10px 0 0;color:#bbb;font-size:11px;">'
+                   f'Could not check this week: {_e(", ".join(failed))} (see logs).</td></tr>')
     return f"""
   <tr><td style="background:white;padding:4px 40px 28px;">
     <table width="100%" cellpadding="0" cellspacing="0">{blocks}</table>
@@ -375,10 +386,10 @@ def competitor_html(results: list[dict]) -> str:
 def build_html(digest: dict, comp_results: list[dict]) -> str:
     headline = digest.get("headline_summary", "Your weekly INOVUES intelligence briefing.")
     total = sum(len(c.get("stories", [])) for c in digest.get("categories", []))
-    n_active = sum(1 for r in comp_results if r.get("news") or r.get("so_what"))
+    n_active = sum(1 for r in comp_results if comp_active(r))
     general = "" if ONLY_COMPETITORS else (
         _section_bar("General News", f"{total} stories &middot; relevance scored 1 to 10 by AI") + general_html(digest))
-    comp = (_section_bar("Competitor Watch", f"{len(comp_results)} competitors &middot; {n_active} with activity &middot; news, LinkedIn, website")
+    comp = (_section_bar("Competitor Watch", f"Last 7 days &middot; {n_active} of {len(comp_results)} competitors with activity")
             + competitor_html(comp_results)) if comp_results else ""
 
     return f"""<!DOCTYPE html>
@@ -455,7 +466,7 @@ def send_email(html: str, subject: str):
 
 def main():
     print(f"INOVUES Weekly Digest - {datetime.now().strftime('%Y-%m-%d %H:%M')}  (covering {WEEK_AGO} to {TODAY})")
-    print(f"State dir: {STATE_DIR}  |  preview_only={PREVIEW_ONLY}  only_competitors={ONLY_COMPETITORS}")
+    print(f"State dir: {STATE_DIR}  |  test_mode={TEST_MODE}  preview_only={PREVIEW_ONLY}  only_competitors={ONLY_COMPETITORS}")
     os.makedirs(STATE_DIR, exist_ok=True)
     sent_urls = load_sent_urls()
 
@@ -482,6 +493,8 @@ def main():
 
     html = build_html(digest, comp_results)
     subject = f"INOVUES Weekly Intelligence - {datetime.now().strftime('%b %d, %Y')}"
+    if TEST_MODE:
+        subject = "[TEST] " + subject
     if PREVIEW_ONLY:
         out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "preview.html")
         with open(out, "w") as f:
@@ -490,6 +503,9 @@ def main():
         return
 
     send_email(html, subject)
+    if TEST_MODE:
+        print("TEST_MODE: links NOT recorded, so the real recipients still get these stories. Done.")
+        return
 
     # Log every URL we just sent so it won't appear again in later weeks
     sent = {s["url"] for c in digest.get("categories", []) for s in c.get("stories", []) if s.get("url")}
